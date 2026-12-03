@@ -80,6 +80,19 @@
             <CheckBox IsChecked="{Binding StartOutputOnLaunch}" Content="Start output when JSPEED opens" />
             <TextBlock Classes="muted" TextWrapping="Wrap"
                        Text="Needs Blackmagic Desktop Video installed. JSPEED sends 8-bit video, so pick the format your monitor or multiviewer expects." />
+
+            <Border Height="1" Background="{StaticResource Line}" />
+            <TextBlock Text="Test pattern" FontWeight="Medium" />
+            <TextBlock Classes="muted" FontSize="14" TextWrapping="Wrap"
+                       Text="A second output on its own device, such as another UltraStudio or the other half of a DeckLink Duo. Choose the device, format, pattern and tone on the Test pattern tab of the main window." />
+            <StackPanel Spacing="8">
+              <TextBlock Text="Ident box text" Classes="muted" />
+              <TextBox Text="{Binding Pattern.Ident}" Watermark="For example, JC LIVE · Screen A" Height="40"
+                       VerticalContentAlignment="Center" MaxLength="60" />
+              <TextBlock Classes="muted" FontSize="12" TextWrapping="Wrap"
+                         Text="Shown in the box on the pattern, above the video format and the time of day." />
+            </StackPanel>
+            <CheckBox IsChecked="{Binding Pattern.StartOnLaunch}" Content="Start the test pattern when JSPEED opens" />
           </StackPanel>
 
           <!-- Media warnings -->

@@ -24,6 +24,11 @@ them; it never starts or stops a stream.
   every recorder and flags any that didn't start, in amber, with the reason.
 - **Program output** to an UltraStudio or DeckLink: event name, date, time of day, take length, and a row
   or tile per recorder that fills red while recording. Lays itself out for 1 to 12+ recorders.
+- **Test pattern generator** on a second Blackmagic output, alongside the program output: HD color bars
+  (SMPTE RP 219), 75% and 100% bars, grid and circle, safe areas, grayscale ramp and steps, and solid fields.
+  An ident box carries your label, the video format and the time of day, with a moving box so a live feed
+  can be told from a frozen one. Optional 1 kHz tone on the embedded audio at -20 or -18 dBFS, continuous or
+  with the EBU left-channel ident (left cut for 250 ms every 3 seconds).
 - **Media warnings** below a time or percentage you set.
 - **Encoders, on air or off air.** Each Streaming Encoder has a table of stream keys with a name for each.
   When it goes live, JSPEED reads the key it's using and shows that name, on its card and in an ON AIR bar
@@ -87,6 +92,10 @@ Without the bridge library, everything works except UltraStudio output, which sa
 
 - **UltraStudio output:** install Blackmagic Desktop Video. JSPEED uses the DeckLink SDK 12.0 interface,
   which current Desktop Video drivers still support.
+- **Test pattern:** needs its own output device, separate from the program output: a second UltraStudio, or
+  another sub-device of a DeckLink Duo or Quad (each half shows up as its own device). Pick it on the
+  Test pattern tab of the main window. Patterns are drawn at the output's native size, in full-range 8-bit
+  RGB, which the driver maps to video levels; the -2% PLUGE bar is below black and comes out at black.
 - **Shoguns:** an FTDI-based USB to RS-422 adapter needs no driver on macOS or Windows 10/11. Use a cable
   wired as the controller side of Sony 9-pin (TX and RX pairs crossed relative to a deck-to-deck cable),
   and turn on RS-422 remote control in AtomOS. On a Mac, pick the `cu.usbserial-…` port.
@@ -117,6 +126,9 @@ JSPEED was written without access to the hardware, so check these on the bench b
    commands differently; if yours isn't found, send me the output of `http://<ki-pro-ip>/descriptors`.
 5. **Format:** try it on a HyperDeck with a scratch drive first.
 6. UltraStudio: start output in each format you use and watch the status for dropped frames.
+7. **Test pattern:** run it on a second device at the same time as the program output. Check the bars on a
+   scope or monitor, that the moving box keeps moving, and that the tone shows on the audio meters at the
+   level you chose, with the left channel dropping out every 3 seconds in ident mode.
 
 ## Layout
 

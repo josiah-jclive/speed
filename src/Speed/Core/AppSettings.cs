@@ -70,6 +70,8 @@ public sealed class AppSettings
     public List<RecorderConfig> Recorders { get; set; } = new();
     public List<EncoderConfig> Encoders { get; set; } = new();
 
+    public PatternSettings Pattern { get; set; } = new();
+
     [JsonIgnore]
     public static string Folder
     {

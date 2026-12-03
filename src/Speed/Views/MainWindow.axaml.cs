@@ -21,7 +21,7 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         _previewTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(200), DispatcherPriority.Background,
-            (_, _) => Preview.InvalidateVisual());
+            (_, _) => RefreshPreviews());
         _previewTimer.Start();
         AppLog.Entries.CollectionChanged += OnLogChanged;
         SetUpStopHold();
@@ -56,6 +56,28 @@ public partial class MainWindow : Window
     }
 
     private MainViewModel? Model => DataContext as MainViewModel;
+
+    private void RefreshPreviews()
+    {
+        if (Model is { ShowPatternPanel: true } vm)
+        {
+            vm.UpdatePatternPreview();
+            PatternImage.InvalidateVisual();
+        }
+        else Preview.InvalidateVisual();
+    }
+
+    private void ShowProgramTab(object? sender, RoutedEventArgs e)
+    {
+        if (Model is { } vm) vm.ShowPatternPanel = false;
+    }
+
+    private void ShowPatternTab(object? sender, RoutedEventArgs e)
+    {
+        if (Model is not { } vm) return;
+        vm.ShowPatternPanel = true;
+        RefreshPreviews();
+    }
 
     protected override void OnDataContextChanged(EventArgs e)
     {

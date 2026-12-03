@@ -76,6 +76,28 @@
     <Style Selector="TextBlock.airword.on.warn">
       <Setter Property="Foreground" Value="{StaticResource Amber}" />
     </Style>
+    <!-- Tabs over the output column: Program output and Test pattern. -->
+    <Style Selector="Button.tab">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="Foreground" Value="{StaticResource Dim}" />
+      <Setter Property="BorderBrush" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0,0,0,2" />
+      <Setter Property="CornerRadius" Value="0" />
+      <Setter Property="Padding" Value="0,6,0,6" />
+      <Setter Property="FontSize" Value="15" />
+      <Setter Property="FontWeight" Value="SemiBold" />
+    </Style>
+    <Style Selector="Button.tab.active">
+      <Setter Property="Foreground" Value="{StaticResource Text}" />
+      <Setter Property="BorderBrush" Value="{StaticResource Text}" />
+    </Style>
+    <Style Selector="Button.tab:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="Foreground" Value="{StaticResource Text}" />
+    </Style>
+    <Style Selector="Button.tab:pressed /template/ ContentPresenter#PART_ContentPresenter">
+      <Setter Property="Background" Value="Transparent" />
+    </Style>
   </Window.Styles>
 
   <Grid RowDefinitions="56,Auto,*">
@@ -91,6 +113,10 @@
           <TextBlock Text="{Binding TitleName}" Foreground="{StaticResource Dim}" FontSize="14" VerticalAlignment="Center" />
         </StackPanel>
         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="16" VerticalAlignment="Center">
+          <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center" IsVisible="{Binding PatternRunning}">
+            <Ellipse Width="8" Height="8" Classes="link" Classes.online="{Binding PatternHealthy}" />
+            <TextBlock Text="Test pattern on" Classes="muted" />
+          </StackPanel>
           <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
             <Ellipse Width="8" Height="8" Classes="link" Classes.online="{Binding OutputHealthy}" />
             <TextBlock Text="{Binding OutputStatus}" Classes="muted" />
@@ -318,10 +344,54 @@
         </ScrollViewer>
       </Grid>
 
-      <!-- Program output and activity -->
+      <!-- Program output and test pattern (tabs), then activity -->
       <Grid Grid.Column="1" RowDefinitions="Auto,Auto,Auto,*" RowSpacing="14">
-        <TextBlock Text="Program output" Classes="h2" Height="34" VerticalAlignment="Center" Padding="0,8,0,0" />
-        <Border Grid.Row="1" Classes="card" Padding="16">
+        <StackPanel Orientation="Horizontal" Spacing="22" Height="34" VerticalAlignment="Bottom">
+          <Button Classes="tab" Classes.active="{Binding !ShowPatternPanel}" Content="Program output" Click="ShowProgramTab" />
+          <Button Classes="tab" Classes.active="{Binding ShowPatternPanel}" Click="ShowPatternTab">
+            <StackPanel Orientation="Horizontal" Spacing="8">
+              <TextBlock Text="Test pattern" />
+              <Ellipse Width="7" Height="7" Fill="{StaticResource Green}" VerticalAlignment="Center"
+                       IsVisible="{Binding PatternRunning}" />
+            </StackPanel>
+          </Button>
+        </StackPanel>
+
+        <Border Grid.Row="1" Classes="card" Padding="16" IsVisible="{Binding ShowPatternPanel}">
+          <StackPanel Spacing="14">
+            <Border CornerRadius="8" ClipToBounds="True" Background="Black">
+              <Image x:Name="PatternImage" Source="{Binding PatternPreview}" Stretch="Uniform" />
+            </Border>
+            <Grid ColumnDefinitions="80,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto" RowSpacing="8">
+              <TextBlock Text="Device" Classes="muted" VerticalAlignment="Center" />
+              <ComboBox Grid.Column="1" ItemsSource="{Binding OutputDevices}" SelectedItem="{Binding PatternDevice}"
+                        HorizontalAlignment="Stretch" IsEnabled="{Binding !PatternRunning}" PlaceholderText="No device found" />
+              <TextBlock Grid.Row="1" Text="Format" Classes="muted" VerticalAlignment="Center" />
+              <ComboBox Grid.Row="1" Grid.Column="1" ItemsSource="{Binding PatternModes}" SelectedItem="{Binding PatternMode}"
+                        HorizontalAlignment="Stretch" IsEnabled="{Binding !PatternRunning}" />
+              <TextBlock Grid.Row="2" Text="Pattern" Classes="muted" VerticalAlignment="Center" />
+              <ComboBox Grid.Row="2" Grid.Column="1" ItemsSource="{Binding PatternKinds}" SelectedItem="{Binding SelectedPatternKind}"
+                        HorizontalAlignment="Stretch" />
+              <TextBlock Grid.Row="3" Text="Tone" Classes="muted" VerticalAlignment="Center" />
+              <ComboBox Grid.Row="3" Grid.Column="1" ItemsSource="{Binding ToneChoices}" SelectedItem="{Binding SelectedTone}"
+                        HorizontalAlignment="Stretch" />
+              <StackPanel Grid.Row="4" Grid.Column="1" Orientation="Horizontal" Spacing="18">
+                <CheckBox IsChecked="{Binding PatternShowIdent}" Content="Ident box" FontSize="13" />
+                <CheckBox IsChecked="{Binding PatternShowMoving}" Content="Moving box" FontSize="13" />
+              </StackPanel>
+              <TextBlock Grid.Row="5" Text="Status" Classes="muted" />
+              <TextBlock Grid.Row="5" Grid.Column="1" Text="{Binding PatternStatus}" FontSize="13" TextWrapping="Wrap" />
+            </Grid>
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+              <Button Classes="quiet" HorizontalAlignment="Stretch" HorizontalContentAlignment="Center"
+                      Command="{Binding TogglePatternCommand}" Content="{Binding PatternButtonText}" />
+              <Button Grid.Column="1" Classes="quiet" Content="Rescan" Command="{Binding RefreshOutputDevicesCommand}"
+                      IsEnabled="{Binding CanRescan}" ToolTip.Tip="Look for UltraStudio and DeckLink devices again" />
+            </Grid>
+          </StackPanel>
+        </Border>
+
+        <Border Grid.Row="1" Classes="card" Padding="16" IsVisible="{Binding !ShowPatternPanel}">
           <StackPanel Spacing="14">
             <Border CornerRadius="8" ClipToBounds="True" Background="Black">
               <Viewbox Stretch="Uniform">
@@ -347,7 +417,7 @@
                 </Panel>
               </Button>
               <Button Grid.Column="1" Classes="quiet" Content="Rescan" Command="{Binding RefreshOutputDevicesCommand}"
-                      IsEnabled="{Binding !OutputRunning}" ToolTip.Tip="Look for UltraStudio and DeckLink devices again" />
+                      IsEnabled="{Binding CanRescan}" ToolTip.Tip="Look for UltraStudio and DeckLink devices again" />
             </Grid>
           </StackPanel>
         </Border>

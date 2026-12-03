@@ -1,5 +1,9 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Avalonia;
+using Avalonia.Media.Imaging;
+using Avalonia.Platform;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
@@ -31,6 +35,7 @@ public sealed partial class MainViewModel : ObservableObject, IOutputSource
 
         RefreshOutputDevices();
         if (Settings.StartOutputOnLaunch && SelectedDevice != null && SelectedMode != null) StartOutput();
+        if (Settings.Pattern.StartOnLaunch && PatternDevice != null && PatternMode != null) StartPattern();
     }
 
     public AppSettings Settings { get; }
@@ -289,6 +294,7 @@ public sealed partial class MainViewModel : ObservableObject, IOutputSource
     private DeckLinkMode? _selectedMode;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanRescan))]
     private bool _outputRunning;
 
     [ObservableProperty]
@@ -308,13 +314,20 @@ public sealed partial class MainViewModel : ObservableObject, IOutputSource
                        ?? value?.Modes.FirstOrDefault();
     }
 
+    /// <summary>Devices are only looked for again while neither output is running.</summary>
+    public bool CanRescan => !OutputRunning && !PatternRunning;
+
     [RelayCommand]
     private void RefreshOutputDevices()
     {
-        if (OutputRunning) return;
+        if (DeckLinkOutput.AnyRunning) return;
         OutputDevices.Clear();
         foreach (var d in DeckLinkOutput.Discover()) OutputDevices.Add(d);
         SelectedDevice = OutputDevices.FirstOrDefault(d => d.Name == Settings.OutputDevice) ?? OutputDevices.FirstOrDefault();
+        // The pattern defaults to a device the program output isn't using.
+        PatternDevice = OutputDevices.FirstOrDefault(d => d.Name == Settings.Pattern.Device)
+                        ?? OutputDevices.FirstOrDefault(d => d != SelectedDevice)
+                        ?? OutputDevices.FirstOrDefault();
         OnPropertyChanged(nameof(OutputUnavailable));
     }
 
@@ -332,7 +345,7 @@ public sealed partial class MainViewModel : ObservableObject, IOutputSource
             AppLog.Warn("Choose an output device and format first.");
             return;
         }
-        if (!DeckLinkOutput.Start(device, mode)) return;
+        if (!DeckLinkOutput.Program.Start(device, mode)) return;
         _pump.Start(this, mode);
         OutputRunning = true;
         Settings.OutputDevice = device.Name;
@@ -343,7 +356,7 @@ public sealed partial class MainViewModel : ObservableObject, IOutputSource
     private void StopOutput()
     {
         _pump.Stop();
-        DeckLinkOutput.Stop();
+        DeckLinkOutput.Program.Stop();
         OutputRunning = false;
     }
 
@@ -351,22 +364,199 @@ public sealed partial class MainViewModel : ObservableObject, IOutputSource
 
     private void UpdateOutputStatus()
     {
+        UpdatePatternStatus();
         if (!OutputRunning)
         {
             OutputStatus = OutputUnavailable ?? "Not started";
             OutputHealthy = false;
             return;
         }
-        var late = DeckLinkOutput.LateFrames;
+        var late = DeckLinkOutput.Program.LateFrames;
         OutputHealthy = late == _lastLate;
         OutputStatus = late == 0 ? "Sending, no dropped frames" : $"Sending, {late} late or dropped frame{(late == 1 ? "" : "s")}";
         _lastLate = late;
+    }
+
+    // ---------- Test pattern ----------
+
+    public sealed record PatternChoice(TestPatternKind Kind, string Name)
+    {
+        public override string ToString() => Name;
+    }
+
+    public sealed record ToneChoice(ToneMode Mode, double Dbfs, string Name)
+    {
+        public override string ToString() => Name;
+    }
+
+    public IReadOnlyList<PatternChoice> PatternKinds { get; } =
+        Enum.GetValues<TestPatternKind>().Select(k => new PatternChoice(k, PatternSettings.KindName(k))).ToList();
+
+    public IReadOnlyList<ToneChoice> ToneChoices { get; } =
+    [
+        new(ToneMode.Off, -20, "Off"),
+        new(ToneMode.Tone, -20, "1 kHz at -20 dBFS"),
+        new(ToneMode.ToneWithIdent, -20, "1 kHz at -20 dBFS, left ident"),
+        new(ToneMode.Tone, -18, "1 kHz at -18 dBFS"),
+        new(ToneMode.ToneWithIdent, -18, "1 kHz at -18 dBFS, left ident"),
+    ];
+
+    /// <summary>Which tab of the output column is showing; view state only.</summary>
+    [ObservableProperty]
+    private bool _showPatternPanel;
+
+    private readonly PatternPump _patternPump = new();
+    private readonly Stopwatch _patternClock = Stopwatch.StartNew();
+    private PatternComposer? _previewComposer;
+    private long _lastPatternLate;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(PatternModes))]
+    private DeckLinkDevice? _patternDevice;
+
+    [ObservableProperty]
+    private DeckLinkMode? _patternMode;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanRescan), nameof(PatternButtonText))]
+    private bool _patternRunning;
+
+    [ObservableProperty]
+    private string _patternStatus = "Not started";
+
+    [ObservableProperty]
+    private bool _patternHealthy;
+
+    public IReadOnlyList<DeckLinkMode> PatternModes => PatternDevice?.Modes ?? Array.Empty<DeckLinkMode>();
+    public string PatternButtonText => PatternRunning ? "Stop pattern" : "Start pattern";
+
+    partial void OnPatternDeviceChanged(DeckLinkDevice? value)
+    {
+        PatternMode = value?.Modes.FirstOrDefault(m => m.Name == Settings.Pattern.Mode)
+                      ?? value?.Modes.FirstOrDefault(m => m.Width == 1920 && m.Height == 1080)
+                      ?? value?.Modes.FirstOrDefault();
+    }
+
+    public PatternChoice SelectedPatternKind
+    {
+        get => PatternKinds.First(k => k.Kind == Settings.Pattern.Kind);
+        set
+        {
+            if (value == null || value.Kind == Settings.Pattern.Kind) return;
+            Settings.Pattern.Kind = value.Kind;
+            PatternSettingChanged();
+        }
+    }
+
+    public bool PatternShowIdent
+    {
+        get => Settings.Pattern.ShowIdent;
+        set
+        {
+            if (value == Settings.Pattern.ShowIdent) return;
+            Settings.Pattern.ShowIdent = value;
+            PatternSettingChanged();
+        }
+    }
+
+    public bool PatternShowMoving
+    {
+        get => Settings.Pattern.ShowMoving;
+        set
+        {
+            if (value == Settings.Pattern.ShowMoving) return;
+            Settings.Pattern.ShowMoving = value;
+            PatternSettingChanged();
+        }
+    }
+
+    public ToneChoice SelectedTone
+    {
+        get => ToneChoices.FirstOrDefault(t => t.Mode == Settings.Pattern.Tone &&
+                                               (t.Mode == ToneMode.Off || t.Dbfs == Settings.Pattern.ToneLevel))
+               ?? ToneChoices[0];
+        set
+        {
+            if (value == null || value == SelectedTone) return;
+            Settings.Pattern.Tone = value.Mode;
+            Settings.Pattern.ToneLevel = value.Dbfs;
+            _patternPump.ApplyTone();
+            PatternSettingChanged();
+            if (PatternRunning) AppLog.Info($"Test pattern tone: {value.Name}.");
+        }
+    }
+
+    private void PatternSettingChanged([System.Runtime.CompilerServices.CallerMemberName] string? property = null)
+    {
+        Settings.Save();
+        OnPropertyChanged(property);
+    }
+
+    [RelayCommand]
+    private void TogglePattern()
+    {
+        if (PatternRunning) StopPattern();
+        else StartPattern();
+    }
+
+    private void StartPattern()
+    {
+        if (PatternDevice is not { } device || PatternMode is not { } mode)
+        {
+            AppLog.Warn("Choose a device and format for the test pattern first.");
+            return;
+        }
+        if (!_patternPump.Start(device, mode, Settings.Pattern)) return;
+        PatternRunning = true;
+        _lastPatternLate = 0;
+        Settings.Pattern.Device = device.Name;
+        Settings.Pattern.Mode = mode.Name;
+        Settings.Save();
+    }
+
+    private void StopPattern()
+    {
+        _patternPump.Stop();
+        PatternRunning = false;
+    }
+
+    private void UpdatePatternStatus()
+    {
+        if (!PatternRunning)
+        {
+            PatternStatus = OutputUnavailable ?? "Not started";
+            PatternHealthy = false;
+            return;
+        }
+        var slot = DeckLinkOutput.Pattern;
+        var late = slot.LateFrames;
+        PatternHealthy = late == _lastPatternLate;
+        _lastPatternLate = late;
+        var tone = Settings.Pattern.Tone == ToneMode.Off ? "no tone" : !slot.HasAudio ? "no audio on this device" : "tone on";
+        PatternStatus = $"Sending on {slot.Device?.Name}, {slot.CurrentMode?.Name}, {tone}" +
+                        (late == 0 ? "" : $", {late} late or dropped frame{(late == 1 ? "" : "s")}");
+    }
+
+    /// <summary>The small live preview of the pattern, redrawn a few times a second by the window.</summary>
+    public WriteableBitmap PatternPreview { get; } =
+        new(new PixelSize(480, 270), new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Premul);
+
+    public void UpdatePatternPreview()
+    {
+        _previewComposer ??= new PatternComposer(480, 270);
+        var modeText = (PatternRunning ? DeckLinkOutput.Pattern.CurrentMode : PatternMode)?.Name ?? "";
+        var px = _previewComposer.Compose(Settings.Pattern, modeText, _patternClock.Elapsed.TotalSeconds, DateTime.Now);
+        using var fb = PatternPreview.Lock();
+        int row = _previewComposer.Width * 4;
+        for (int y = 0; y < _previewComposer.Height; y++)
+            Marshal.Copy(px, y * row, fb.Address + y * fb.RowBytes, row);
     }
 
     public async Task ShutdownAsync()
     {
         _timer.Stop();
         StopOutput();
+        StopPattern();
         DeckLinkOutput.Shutdown();
         await Task.WhenAll(Recorders.Select(r => r.ShutdownAsync())
             .Concat(Encoders.Select(e => e.ShutdownAsync())));

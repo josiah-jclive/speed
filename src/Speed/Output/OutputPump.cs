@@ -67,6 +67,6 @@ public sealed class OutputPump
                 (_pixels[i], _pixels[i + 2]) = (_pixels[i + 2], _pixels[i]);
         }
 
-        DeckLinkOutput.Submit(_pixels, _width, _height);
+        DeckLinkOutput.Program.Submit(_pixels, _width, _height);
     }
 }

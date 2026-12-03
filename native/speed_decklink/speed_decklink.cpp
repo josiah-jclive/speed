@@ -1,9 +1,17 @@
 // JSPEED DeckLink bridge. Built against DeckLink SDK 12.0 headers, which newer
 // Desktop Video drivers (14.x and later) still support through their legacy layer.
+//
+// Two output slots run side by side on different devices: slot 0 is the program output
+// (status graphic), slot 1 the test pattern. A slot can also carry 48 kHz stereo audio,
+// which the bridge generates itself (silence or a 1 kHz tone), so it never glitches when
+// the app is busy.
 
 #include "speed_decklink.h"
 
 #include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -34,7 +42,15 @@ enum Error {
     kEnableFailed = 3,
     kFrameFailed = 4,
     kStartFailed = 5,
+    kDeviceBusy = 6,
+    kBadSlot = 7,
 };
+
+constexpr int kSlots = 2;
+constexpr int kSampleRate = 48000;
+constexpr unsigned int kAudioChannels = 2;
+// Keep about 200 ms of audio queued ahead of playback.
+constexpr unsigned int kAudioWaterLevel = kSampleRate / 5;
 
 std::string ToStd(DLString s)
 {
@@ -103,15 +119,17 @@ class Player;
 
 std::vector<Device> g_devices;
 bool g_initialised = false;
-Player* g_player = nullptr;
+Player* g_players[kSlots] = {};
+int g_playerDevice[kSlots] = {-1, -1};
 std::mutex g_apiLock;
 
 // Owns one scheduled-playback session. DeckLink calls ScheduledFrameCompleted on
 // its own thread; each completed frame is refilled with the newest picture and
-// scheduled again, so playback never runs dry.
-class Player : public IDeckLinkVideoOutputCallback {
+// scheduled again, so playback never runs dry. With audio on, DeckLink also calls
+// RenderAudioSamples, and the player keeps its audio queue topped up.
+class Player : public IDeckLinkVideoOutputCallback, public IDeckLinkAudioOutputCallback {
 public:
-    Player(IDeckLinkOutput* output, const Mode& mode) : output_(output), mode_(mode)
+    Player(IDeckLinkOutput* output, const Mode& mode, bool audio) : output_(output), mode_(mode), wantAudio_(audio)
     {
         output_->AddRef();
         latest_.assign(size_t(mode.width) * mode.height * 4, 0);
@@ -123,6 +141,14 @@ public:
     {
         if (output_->EnableVideoOutput(mode_.id, bmdVideoOutputFlagDefault) != S_OK) return kEnableFailed;
         output_->SetScheduledFrameCompletionCallback(this);
+
+        // Audio is best effort: if the device won't take it, video still runs.
+        if (wantAudio_ &&
+            output_->EnableAudioOutput(bmdAudioSampleRate48kHz, bmdAudioSampleType16bitInteger, kAudioChannels,
+                                       bmdAudioOutputStreamTimestamped) == S_OK) {
+            audioOn_ = true;
+            output_->SetAudioCallback(this);
+        }
 
         const int rowBytes = mode_.width * 4;
         for (int i = 0; i < kPreroll; i++) {
@@ -136,6 +162,25 @@ public:
             Fill(frame);
             Schedule(frame);
         }
+
+        if (audioOn_) {
+            // As in Blackmagic's SignalGenerator sample: preroll audio, and playback starts
+            // from the first RenderAudioSamples(preroll) call. Wait here for the result.
+            if (output_->BeginAudioPreroll() == S_OK) {
+                std::unique_lock<std::mutex> lock(startLock_);
+                startCv_.wait_for(lock, std::chrono::seconds(2), [this] { return startResult_ >= 0; });
+                if (startResult_ == kOk) {
+                    running_ = true;
+                    return kOk;
+                }
+            }
+            // Preroll didn't start playback; fall back to video only.
+            prerollDone_ = true;
+            output_->SetAudioCallback(nullptr);
+            output_->DisableAudioOutput();
+            audioOn_ = false;
+        }
+
         if (output_->StartScheduledPlayback(0, mode_.scale, 1.0) != S_OK) {
             Stop();
             return kStartFailed;
@@ -151,6 +196,11 @@ public:
             BMDTimeValue stoppedAt = 0;
             output_->StopScheduledPlayback(0, &stoppedAt, 0);
             running_ = false;
+        }
+        if (audioOn_) {
+            output_->SetAudioCallback(nullptr);
+            output_->DisableAudioOutput();
+            audioOn_ = false;
         }
         output_->SetScheduledFrameCompletionCallback(nullptr);
         output_->DisableVideoOutput();
@@ -168,6 +218,16 @@ public:
     }
 
     long long LateFrames() const { return late_.load(); }
+    bool HasAudio() const { return audioOn_; }
+
+    // mode: 0 silence, 1 continuous tone, 2 tone with the left channel cut for 250 ms every
+    // 3 seconds (EBU stereo ident), so left and right can be told apart.
+    void SetTone(int mode, double frequency, double levelDbfs)
+    {
+        toneMode_ = mode;
+        toneFrequency_ = frequency;
+        toneLevel_ = levelDbfs;
+    }
 
     ~Player()
     {
@@ -195,6 +255,22 @@ public:
 
     HRESULT STDMETHODCALLTYPE ScheduledPlaybackHasStopped() override { return S_OK; }
 
+    // IDeckLinkAudioOutputCallback
+    HRESULT STDMETHODCALLTYPE RenderAudioSamples(DLBool preroll) override
+    {
+        if (stopping_) return S_OK;
+        TopUpAudio();
+        if (preroll && !prerollDone_.exchange(true)) {
+            int result = output_->StartScheduledPlayback(0, mode_.scale, 1.0) == S_OK ? kOk : kStartFailed;
+            {
+                std::lock_guard<std::mutex> lock(startLock_);
+                startResult_ = result;
+            }
+            startCv_.notify_all();
+        }
+        return S_OK;
+    }
+
     // IUnknown: lifetime is managed by the bridge, so reference counting is nominal.
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, LPVOID* ppv) override
     {
@@ -207,6 +283,11 @@ public:
 #endif
         if (isUnknown || SameIID(iid, IID_IDeckLinkVideoOutputCallback)) {
             *ppv = static_cast<IDeckLinkVideoOutputCallback*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (SameIID(iid, IID_IDeckLinkAudioOutputCallback)) {
+            *ppv = static_cast<IDeckLinkAudioOutputCallback*>(this);
             AddRef();
             return S_OK;
         }
@@ -233,6 +314,38 @@ private:
         nextTime_ += mode_.duration;
     }
 
+    // Each sample is worked out from its absolute position in the stream, so samples
+    // DeckLink didn't take are simply generated again next time, and the tone never drifts.
+    void TopUpAudio()
+    {
+        std::lock_guard<std::mutex> lock(audioLock_);
+        unsigned int buffered = 0;
+        if (output_->GetBufferedAudioSampleFrameCount(&buffered) != S_OK || buffered >= kAudioWaterLevel) return;
+        const unsigned int count = kAudioWaterLevel - buffered;
+        audioBuffer_.assign(size_t(count) * kAudioChannels, 0);
+
+        const int mode = toneMode_;
+        if (mode != 0) {
+            const double amplitude = 32767.0 * std::pow(10.0, toneLevel_.load() / 20.0);
+            const double frequency = toneFrequency_;
+            const long long identPeriod = 3LL * kSampleRate, identGap = kSampleRate / 4;
+            const double twoPi = 6.283185307179586;
+            for (unsigned int i = 0; i < count; i++) {
+                const long long n = audioTime_ + i;
+                // n modulo the sample rate keeps the sine argument small and exact for whole-Hz tones.
+                const double t = double(n % kSampleRate) / kSampleRate;
+                const short v = short(std::lround(amplitude * std::sin(twoPi * frequency * t)));
+                const bool leftCut = mode == 2 && (n % identPeriod) < identGap;
+                audioBuffer_[size_t(i) * 2] = leftCut ? 0 : v;
+                audioBuffer_[size_t(i) * 2 + 1] = v;
+            }
+        }
+
+        unsigned int written = 0;
+        if (output_->ScheduleAudioSamples(audioBuffer_.data(), count, audioTime_, kSampleRate, &written) == S_OK)
+            audioTime_ += written;
+    }
+
     IDeckLinkOutput* output_;
     Mode mode_;
     std::vector<IDeckLinkMutableVideoFrame*> frames_;
@@ -243,6 +356,20 @@ private:
     std::atomic<bool> stopping_{false};
     bool running_ = false;
     std::atomic<ULONG> refs_{1};
+
+    // Audio
+    bool wantAudio_ = false;
+    bool audioOn_ = false;
+    std::atomic<bool> prerollDone_{false};
+    std::mutex startLock_;
+    std::condition_variable startCv_;
+    int startResult_ = -1;
+    std::mutex audioLock_;
+    std::vector<short> audioBuffer_;
+    long long audioTime_ = 0;
+    std::atomic<int> toneMode_{0};
+    std::atomic<double> toneFrequency_{1000.0};
+    std::atomic<double> toneLevel_{-20.0};
 };
 
 void ReleaseDevices()
@@ -255,6 +382,23 @@ void ReleaseDevices()
 }
 
 bool ValidDevice(int device) { return device >= 0 && device < int(g_devices.size()); }
+bool ValidSlot(int slot) { return slot >= 0 && slot < kSlots; }
+
+bool AnyRunning()
+{
+    for (auto* p : g_players)
+        if (p) return true;
+    return false;
+}
+
+void StopSlot(int slot)
+{
+    if (!g_players[slot]) return;
+    g_players[slot]->Stop();
+    delete g_players[slot];
+    g_players[slot] = nullptr;
+    g_playerDevice[slot] = -1;
+}
 
 } // namespace
 
@@ -265,6 +409,8 @@ SPD_API int spd_init(void)
     // Fine if COM is already set up on this thread in another mode.
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 #endif
+    // Device numbers must stay put while anything is playing.
+    if (g_initialised && AnyRunning()) return int(g_devices.size());
     ReleaseDevices();
     IDeckLinkIterator* it = CreateIterator();
     if (!it) return -1;
@@ -337,55 +483,76 @@ SPD_API int spd_mode_info(int device, int mode, char* name, int nameLength, int*
     return 1;
 }
 
-SPD_API int spd_start(int device, unsigned int modeId)
+SPD_API int spd_slot_start(int slot, int device, unsigned int modeId, int audio)
 {
     std::lock_guard<std::mutex> lock(g_apiLock);
+    if (!ValidSlot(slot)) return kBadSlot;
     if (!ValidDevice(device)) return kNoDevice;
-    if (g_player) {
-        g_player->Stop();
-        delete g_player;
-        g_player = nullptr;
-    }
+    StopSlot(slot);
+    for (int other = 0; other < kSlots; other++)
+        if (other != slot && g_players[other] && g_playerDevice[other] == device) return kDeviceBusy;
     for (const Mode& m : g_devices[device].modes) {
         if (unsigned(m.id) != modeId) continue;
-        auto* player = new Player(g_devices[device].output, m);
+        auto* player = new Player(g_devices[device].output, m, audio != 0);
         int result = player->Start();
         if (result != kOk) {
             delete player;
             return result;
         }
-        g_player = player;
+        g_players[slot] = player;
+        g_playerDevice[slot] = device;
         return kOk;
     }
     return kModeNotFound;
 }
 
-SPD_API void spd_submit(const unsigned char* bgra, int width, int height, int rowBytes)
+SPD_API void spd_slot_submit(int slot, const unsigned char* bgra, int width, int height, int rowBytes)
 {
     // Not taking g_apiLock: submit runs every frame and the player guards its own buffer.
-    Player* p = g_player;
+    if (!ValidSlot(slot)) return;
+    Player* p = g_players[slot];
     if (p && bgra) p->Submit(bgra, width, height, rowBytes);
 }
 
-SPD_API void spd_stop(void)
+SPD_API void spd_slot_stop(int slot)
 {
     std::lock_guard<std::mutex> lock(g_apiLock);
-    if (!g_player) return;
-    g_player->Stop();
-    delete g_player;
-    g_player = nullptr;
+    if (ValidSlot(slot)) StopSlot(slot);
 }
 
-SPD_API long long spd_late_frames(void)
+SPD_API long long spd_slot_late_frames(int slot)
 {
-    Player* p = g_player;
+    if (!ValidSlot(slot)) return 0;
+    Player* p = g_players[slot];
     return p ? p->LateFrames() : 0;
 }
 
+SPD_API int spd_slot_has_audio(int slot)
+{
+    if (!ValidSlot(slot)) return 0;
+    Player* p = g_players[slot];
+    return p && p->HasAudio() ? 1 : 0;
+}
+
+SPD_API void spd_slot_set_tone(int slot, int mode, double frequency, double levelDbfs)
+{
+    std::lock_guard<std::mutex> lock(g_apiLock);
+    if (ValidSlot(slot) && g_players[slot]) g_players[slot]->SetTone(mode, frequency, levelDbfs);
+}
+
+// The single-output calls from earlier versions, kept as slot 0.
+SPD_API int spd_start(int device, unsigned int modeId) { return spd_slot_start(0, device, modeId, 0); }
+SPD_API void spd_submit(const unsigned char* bgra, int width, int height, int rowBytes)
+{
+    spd_slot_submit(0, bgra, width, height, rowBytes);
+}
+SPD_API void spd_stop(void) { spd_slot_stop(0); }
+SPD_API long long spd_late_frames(void) { return spd_slot_late_frames(0); }
+
 SPD_API void spd_shutdown(void)
 {
-    spd_stop();
     std::lock_guard<std::mutex> lock(g_apiLock);
+    for (int slot = 0; slot < kSlots; slot++) StopSlot(slot);
     ReleaseDevices();
     g_initialised = false;
 }
