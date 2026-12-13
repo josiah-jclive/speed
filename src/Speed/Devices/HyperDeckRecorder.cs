@@ -293,16 +293,39 @@ public sealed class HyperDeckRecorder : Recorder
         if (f.TryGetValue("slot id", out var id) && int.TryParse(id, out var slot) && _activeSlot > 0 && slot != _activeSlot)
             return;
 
-        var mounted = f.TryGetValue("status", out var status) && status.Equals("mounted", StringComparison.OrdinalIgnoreCase);
-        TimeSpan? left = null;
-        if (mounted && f.TryGetValue("recording time", out var secs) && double.TryParse(secs, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var s))
-            left = TimeSpan.FromSeconds(s);
-        var label = f.TryGetValue("slot id", out var sid) ? $"Media, slot {sid}" : "Media";
-        Post(() =>
+        // While recording, the HyperDeck's slot notifications carry only the fields that changed,
+        // usually the slot id and recording time with no status line. A missing status means
+        // "unchanged", not "no media"; reading it as unmounted made the card flash "No media".
+        var hasStatus = f.TryGetValue("status", out var status);
+        var mounted = hasStatus && status!.Equals("mounted", StringComparison.OrdinalIgnoreCase);
+        TimeSpan? time = null;
+        if (f.TryGetValue("recording time", out var secs) &&
+            double.TryParse(secs, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var s))
+            time = TimeSpan.FromSeconds(s);
+
+        string? label = f.TryGetValue("slot id", out var sid) ? $"Media, slot {sid}" : null;
+
+        if (hasStatus && !mounted)
         {
-            MediaTimeLeft = left;
-            MediaLabel = label;
-        });
+            // The slot really is empty or ejected.
+            Post(() =>
+            {
+                MediaTimeLeft = null;
+                if (label != null) MediaLabel = label;
+            });
+        }
+        else if (time is { } left)
+        {
+            Post(() =>
+            {
+                MediaTimeLeft = left;
+                if (label != null) MediaLabel = label;
+            });
+        }
+        else if (label != null)
+        {
+            Post(() => MediaLabel = label);
+        }
     }
 
     private void ApplyConfiguration(IReadOnlyDictionary<string, string> f)
