@@ -293,15 +293,23 @@ public sealed class HyperDeckRecorder : Recorder
         if (f.TryGetValue("slot id", out var id) && int.TryParse(id, out var slot) && _activeSlot > 0 && slot != _activeSlot)
             return;
 
-        var mounted = f.TryGetValue("status", out var status) && status.Equals("mounted", StringComparison.OrdinalIgnoreCase);
+        // Slot notifications carry only the fields that changed. While recording that's usually just
+        // "recording time", with no "status", so a missing field means "unchanged", not "no media".
+        // Only an explicit status other than mounted clears the media reading.
+        bool? mounted = f.TryGetValue("status", out var status)
+            ? status.Equals("mounted", StringComparison.OrdinalIgnoreCase)
+            : null;
         TimeSpan? left = null;
-        if (mounted && f.TryGetValue("recording time", out var secs) && double.TryParse(secs, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var s))
+        if (mounted != false && f.TryGetValue("recording time", out var secs) &&
+            double.TryParse(secs, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var s))
             left = TimeSpan.FromSeconds(s);
-        var label = f.TryGetValue("slot id", out var sid) ? $"Media, slot {sid}" : "Media";
+        string? label = f.TryGetValue("slot id", out var sid) ? $"Media, slot {sid}" : null;
+        if (mounted == null && left == null && label == null) return;
         Post(() =>
         {
-            MediaTimeLeft = left;
-            MediaLabel = label;
+            if (mounted == false) MediaTimeLeft = null;
+            else if (left != null) MediaTimeLeft = left;
+            if (label != null) MediaLabel = label;
         });
     }
 
